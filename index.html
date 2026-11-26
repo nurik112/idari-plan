@@ -278,7 +278,7 @@ dialog#adlg{width:min(520px,94vw);max-height:80vh;overflow:auto}
 <div class="row" style="margin-top:8px"><select id="h-sel"><option value="">Yükleniyor…</option></select><button id="h-rest" style="flex:0 0 auto">Bu sürüme dön</button></div></div>
 <div class="xs"><b>Hesap kilidi ve güvenlik</b>
 <div id="lock-info" class="muted"></div>
-<div style="margin-top:8px"><button id="lock-btn"></button> <button id="cid-btn">Client ID değiştir</button></div>
+<div style="margin-top:8px"><button id="lock-btn"></button> </div>
 <div style="margin-top:8px"><button id="lo">Çıkış yap</button> <button id="revoke">Google erişimini kaldır</button></div></div>
 <div id="x-msg" style="margin-top:10px;font-size:13px;min-height:18px"></div>
 <div class="act"><button class="p" id="x-close">Kapat</button></div></dialog>
@@ -652,13 +652,39 @@ $("x-ics").onclick=exportIcs;
 $("h-reset").onclick=function(){S.hol={};save();render();xmsg("Özel tatiller silindi; yerleşik liste kullanılıyor.");};
 
 // ===================== Google / Drive katmanı (sunucusuz) =====================
-var CFG_CLIENT=localStorage.getItem("idariplan:clientid")||"";
+var CFG_CLIENT="229255212242-ud9oepjrl842i8g63s5dq629ijblq0i5.apps.googleusercontent.com";
 var OWNER=localStorage.getItem("idariplan:owner")||"";
 var SCOPE="openid email profile https://www.googleapis.com/auth/drive.file";
 var DRIVE_FILE="idari-plan.json";
 var G={token:"",exp:0,email:"",tokenClient:null,fileId:localStorage.getItem("idariplan:fileid")||""};
 var ST={rev:0,dirty:false,busy:false,t:null,loaded:false};
 var CK="idariplan:cache";
+// --- Oturum: erişim anahtarı localStorage'da saklanır; süresi dolunca açılır pencere yerine
+// Google'a sessiz yönlendirme (prompt=none) yapılır, böylece dokunmak gerekmez.
+var TK="idariplan:tok";
+function saveTok(){try{localStorage.setItem(TK,JSON.stringify({t:G.token,e:G.exp,m:G.email}));}catch(e){}}
+function clearTok(){G.token="";G.exp=0;try{localStorage.removeItem(TK);}catch(e){}}
+function tokOk(){return !!(G.token&&G.exp>Date.now());}
+function loadTok(){try{var o=JSON.parse(localStorage.getItem(TK)||"null");if(o&&o.t&&o.e>Date.now()){G.token=o.t;G.exp=o.e;if(o.m&&!G.email)G.email=o.m;return true;}}catch(e){}return false;}
+function redirectUri(){return location.origin+location.pathname.replace(/index\.html$/,"");}
+function silentRecently(){try{return Date.now()-(+sessionStorage.getItem("idariplan:silentAt")||0)<60000;}catch(e){return false;}}
+function authRedirect(silent){
+  var st=Math.random().toString(36).slice(2)+Date.now().toString(36);
+  try{sessionStorage.setItem("idariplan:st",st);if(silent)sessionStorage.setItem("idariplan:silentAt",String(Date.now()));}catch(e){}
+  var q={client_id:CFG_CLIENT,redirect_uri:redirectUri(),response_type:"token",scope:SCOPE,include_granted_scopes:"true",state:st,prompt:silent?"none":"select_account"};
+  var hint=G.email||OWNER;if(hint)q.login_hint=hint;
+  location.assign("https://accounts.google.com/o/oauth2/v2/auth?"+new URLSearchParams(q).toString());
+}
+function isTyping(){var a=document.activeElement;return !!(a&&(/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)||a.isContentEditable));}
+var AUTH_RET=(function(){
+  var h=location.hash||"";if(!/(access_token|error)=/.test(h))return null;
+  var p=new URLSearchParams(h.slice(1));
+  try{history.replaceState(null,"",location.pathname+location.search);}catch(e){}
+  var st="";try{st=sessionStorage.getItem("idariplan:st")||"";sessionStorage.removeItem("idariplan:st");}catch(e){}
+  if(!st||p.get("state")!==st)return {error:"state"};
+  if(p.get("access_token")){G.token=p.get("access_token");G.exp=Date.now()+((+p.get("expires_in")||3600)-120)*1000;return {ok:true};}
+  return {error:p.get("error")||"error"};
+})();
 
 function setStat(m,bad){var e=$("sync");e.className=bad?"bad":(/^(Kaydediliyor|Drive okunuyor|Yükleniyor|Google penceresi)/.test(m)?"busy":"");e.title=m;var t=e.querySelector(".st");if(t)t.textContent=m;}
 function snap(){return {tasks:S.tasks,done:S.done,skip:S.skip,hol:S.hol,notes:S.notes,stk:S.stk,arch:S.arch||[]};}
@@ -680,7 +706,12 @@ function requestToken(interactive){
     try{G.tokenClient.requestAccessToken(G.email?{prompt:"",hint:G.email}:{prompt:""});}catch(e){reject(e);}
   });
 }
-async function ensureToken(){if(G.token&&G.exp>Date.now())return G.token;return await requestToken(false);}
+async function ensureToken(){
+  if(tokOk())return G.token;
+  if(loadTok())return G.token;
+  if(!navigator.onLine||silentRecently())throw new Error("token");
+  return new Promise(function(){(function w(){if(isTyping()){setTimeout(w,1500);return;}cacheW(ST.dirty);authRedirect(true);})();});
+}
 async function fetchEmail(){var r=await fetch("https://www.googleapis.com/oauth2/v3/userinfo",{headers:{Authorization:"Bearer "+G.token}});if(!r.ok)throw new Error("userinfo "+r.status);var j=await r.json();G.email=j.email||"";return G.email;}
 
 async function driveFindFile(){
@@ -764,8 +795,9 @@ async function pushDrive(){
   }finally{ST.busy=false;}
   return okR;
 }
-async function pullDrive(){
+async function pullDrive(fromUser){
   if(!G.email||!G.token||ST.dirty||ST.busy||!ST.loaded)return;
+  if(!tokOk()&&!loadTok()&&!fromUser)return;
   try{await ensureToken();var m=await driveMeta();if(m&&m.rev>ST.rev){var remote=await driveRead();if(remote){applyData(remote.data||remote,remote.rev||m.rev);setStat(G.email+" · güncellendi "+pad(new Date().getHours())+":"+pad(new Date().getMinutes()));}}}catch(e){}
 }
 async function loadFromDrive(){
@@ -786,43 +818,46 @@ function lgMsg(m){$("lg-msg").textContent=m;}
 function showLogin(m){$("login").style.display="flex";$("setup").style.display="none";$("lg-btn").style.display="";$("lg-msg").style.display="";lgMsg(m||"Devam etmek için Google hesabınızla giriş yapın.");}
 function hideLogin(){$("login").style.display="none";}
 function showSetup(){$("login").style.display="flex";$("setup").style.display="";$("lg-btn").style.display="none";$("lg-msg").textContent="İlk kurulum";}
-function needReauth(){showLogin("Oturum süresi doldu. Yeniden giriş yapın (değişiklikleriniz bu cihazda bekliyor).");}
+function needReauth(){clearTok();if(navigator.onLine&&!silentRecently()){cacheW(true);authRedirect(true);return;}showLogin("Oturum süresi doldu. Yeniden giriş yapın (değişiklikleriniz bu cihazda bekliyor).");}
 function headerAccount(){if(G.email)setStat(G.email+" · bağlı");}
 
 function softLogin(){
-  function go(){return requestToken(false).then(function(){return loadFromDrive();});}
-  go().catch(function(){
-    setStat(G.email+" · eşitlenmedi — bir yere dokunun",true);
-    function h(){document.removeEventListener("click",h,true);document.removeEventListener("keydown",h,true);
-      setStat(G.email+" · bağlanıyor…");
-      go().catch(function(){showLogin("Oturum yenilenemedi. Google ile giriş yapın (değişiklikleriniz bu cihazda bekliyor).");});}
-    document.addEventListener("click",h,true);document.addEventListener("keydown",h,true);
-  });
+  if(tokOk()||loadTok()){
+    loadFromDrive().catch(function(e){
+      var m=String(e&&e.message||"");
+      if(/401|403/.test(m)){clearTok();if(!silentRecently()){cacheW(ST.dirty);authRedirect(true);return;}}
+      setStat(G.email+" · eşitlenemedi",true);
+    });
+    return;
+  }
+  if(!silentRecently()){cacheW(ST.dirty);authRedirect(true);return;}
+  showLogin("Oturum yenilenemedi. Google ile giriş yapın (değişiklikleriniz bu cihazda bekliyor).");
+}
+function afterRedirectLogin(oc){
+  showLogin("Giriş yapılıyor…");$("lg-btn").style.display="none";
+  fetchEmail().then(function(){
+    if(OWNER&&G.email!==OWNER){var o=G.email;clearTok();G.email="";showLogin("Bu tarayıcı "+OWNER+" hesabına kilitli; "+o+" ile giriş yapıldı.");return;}
+    saveTok();
+    if(oc&&oc.data&&oc.email===G.email){applyData(oc.data,oc.rev||0);ST.loaded=true;if(oc.pending){ST.dirty=true;cacheW(true);}}
+    hideLogin();
+    return loadFromDrive();
+  }).catch(function(){clearTok();showLogin("Giriş tamamlanamadı; tekrar deneyin.");});
 }
 function boot(){
-  if(!CFG_CLIENT){showSetup();return;}
   var oc=cacheR();
+  if(AUTH_RET&&AUTH_RET.ok){afterRedirectLogin(oc);return;}
   if(oc&&oc.data&&oc.email&&(!OWNER||oc.email===OWNER)){
     G.email=oc.email;applyData(oc.data,oc.rev||0);ST.loaded=true;
     if(oc.pending){ST.dirty=true;cacheW(true);}
+    if(AUTH_RET&&AUTH_RET.error){showLogin("Oturum yenilenemedi. Google ile giriş yapın (değişiklikleriniz bu cihazda bekliyor).");return;}
     hideLogin();
     if(!navigator.onLine){setStat(G.email+" · çevrimdışı — son kayıt gösteriliyor",true);return;}
     setStat(G.email+" · bağlanıyor…");softLogin();return;
   }
-  showLogin("Yükleniyor…");$("lg-btn").style.display="none";
-  loadGis(function(){$("lg-btn").style.display="";lgMsg("Devam etmek için Google hesabınızla giriş yapın.");});
+  showLogin(AUTH_RET&&AUTH_RET.error&&AUTH_RET.error!=="interaction_required"&&AUTH_RET.error!=="login_required"?"Giriş tamamlanamadı; tekrar deneyin.":"Devam etmek için Google hesabınızla giriş yapın.");
 }
 $("cid-save").onclick=function(){var v=$("cid-in").value.trim();if(!v){$("cid-in").focus();return;}localStorage.setItem("idariplan:clientid",v);location.reload();};
-$("lg-btn").onclick=async function(){
-  lgMsg("Google penceresi açılıyor…");
-  try{
-    await requestToken(true);
-    await fetchEmail();
-    if(OWNER&&G.email!==OWNER){lgMsg("Bu tarayıcı "+OWNER+" hesabına kilitli. Farklı bir hesapla giriş yapıldı.");G.token="";G.email="";return;}
-    hideLogin();
-    await loadFromDrive();
-  }catch(e){var msg=String(e.message||"");lgMsg(msg.indexOf("popup")>=0?"Giriş penceresi açılamadı; tarayıcının açılır pencere engelini kaldırıp tekrar deneyin.":"Giriş tamamlanamadı; tekrar deneyin.");}
-};
+$("lg-btn").onclick=function(){lgMsg("Google'a yönlendiriliyor…");authRedirect(false);};
 
 function srvInfo(){
   $("srv-info").innerHTML=G.email?("Hesap: <b>"+G.email+"</b><br>Drive: "+(G.fileId?"bağlı (idari-plan.json)":"ilk kayıtta oluşturulacak")):"Giriş yapılmadı.";
@@ -844,12 +879,12 @@ $("d-back").onclick=async function(){
   catch(e){xmsg("Okunamadı: "+(e.message||""));}
 };
 $("lock-btn").onclick=function(){if(OWNER){OWNER="";localStorage.removeItem("idariplan:owner");}else if(G.email){OWNER=G.email;localStorage.setItem("idariplan:owner",OWNER);}else{xmsg("Önce giriş yapın.");return;}srvInfo();};
-$("cid-btn").onclick=function(){var v=prompt("Google Client ID",CFG_CLIENT||"");if(v!=null){v=v.trim();if(v)localStorage.setItem("idariplan:clientid",v);else localStorage.removeItem("idariplan:clientid");location.reload();}};
-$("lo").onclick=function(){G.token="";G.email="";G.exp=0;try{localStorage.removeItem(CK);}catch(e){}location.reload();};
-$("revoke").onclick=function(){try{if(G.token&&gisReady())google.accounts.oauth2.revoke(G.token,function(){});}catch(e){}G.token="";G.email="";G.exp=0;location.reload();};
+if($("cid-btn"))$("cid-btn").onclick=function(){var v=prompt("Google Client ID",CFG_CLIENT||"");if(v!=null){v=v.trim();if(v)localStorage.setItem("idariplan:clientid",v);else localStorage.removeItem("idariplan:clientid");location.reload();}};
+$("lo").onclick=function(){clearTok();G.email="";try{localStorage.removeItem(CK);}catch(e){}location.reload();};
+$("revoke").onclick=function(){var t=G.token;clearTok();G.email="";try{localStorage.removeItem(CK);}catch(e){}var go=function(){location.reload();};if(t)fetch("https://oauth2.googleapis.com/revoke?token="+encodeURIComponent(t),{method:"POST",mode:"no-cors"}).then(go,go);else go();};
 $("sync").onclick=openX;
 
-document.addEventListener("visibilitychange",function(){if(document.visibilityState==="visible")pullDrive();else if(ST.dirty){clearTimeout(ST.t);pushDrive();}});
+document.addEventListener("visibilitychange",function(){if(document.visibilityState==="visible")pullDrive(true);else if(ST.dirty){clearTimeout(ST.t);pushDrive();}});
 window.addEventListener("online",function(){if(!G.token&&G.email){showLogin("Çevrimiçi oldunuz. Güncel veriyi almak için giriş yapın (değişiklikleriniz bu cihazda bekliyor).");}else if(ST.dirty)pushDrive();else pullDrive();});
 setInterval(function(){if(document.visibilityState==="visible")pullDrive();},60000);
 window.addEventListener("beforeunload",function(e){if(ST.dirty||ST.busy){e.preventDefault();e.returnValue="";}});
